@@ -1,0 +1,47 @@
+---
+title: "OSM_api"
+output:
+  html_document: default
+  pdf_document: default
+  keep_md: true
+date: '2025-10-29'
+---
+
+### Accessing OSM maps api ###
+
+# Importing necessary packages
+```{r}
+library(tidyverse)
+library(tidygeocoder)
+```
+
+# Importing table of tweets (Please adjust file path in however way is appropriate)
+
+```{r}
+table<-readr::read_csv("/home/cluster_user/Geo/tweet_table_crickets.csv")
+```
+
+# Calling OSM api to get search results of available Tweeter data
+
+```{r}
+geo_code_tbl <- table %>%
+  tidygeocoder::geocode(
+    address = location,
+    method = "osm",
+    full_results = TRUE,
+    flatten = TRUE,
+    progress_bar = TRUE,
+    custom_query = list(addressdetails=1))
+```
+
+# Checking amount of NA in results table
+
+```{r}
+table(is.na(geo_code_tbl$lat))
+```
+
+# Saving table of data with adittional geographical informations that we got in previous step
+
+```{r}
+write_csv(geo_code_tbl, "tweet_table_crickets_geo.csv")
+```
