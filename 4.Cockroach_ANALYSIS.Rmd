@@ -1,0 +1,936 @@
+---
+title: "Cockroach_analysis"
+output:
+  html_document:
+    toc: yes
+    df_print: paged
+  html_notebook:
+    toc: yes
+---
+
+
+
+# Part I. Generating a Word Cloud
+
+```{r}
+library(wordcloud)
+library(RColorBrewer)
+library(tm)
+library(SnowballC)
+library(slam)
+library(textstem)
+library(dplyr)
+library(stringr)
+library(seasonal)
+library(ggplot2)
+library(ggmap)
+library(maps)
+library(mapdata)
+library(plyr)
+library(foreach)
+library(lubridate)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(tsibble)
+library(fable)
+library(feasts)
+library(viridis)
+library(readr)
+library(radiant.data)
+```
+# Setting system language
+```{r}
+Sys.setlocale("LC_TIME","en_US.UTF-8")
+```
+
+## Importing table of tweets (Please adjust file path in however way is appropriate)
+
+```{r}
+data_cockroach = read.csv('~/Twitter/Cockroach/tweet_table_cockroach_geo_timezone.csv', header=TRUE, stringsAsFactors = FALSE)
+data_idrow_cockroach <- tibble::rowid_to_column(data_cockroach, "doc_id")
+```
+
+## Deleting rows including chosen repetetive words
+
+```{r}
+list_of_words <- c(".etsy.|.ebay.|.store.")
+data_cockroach <- data_cockroach %>%
+  filter(!str_detect(text,  regex(list_of_words, ignore_case = TRUE)))
+```
+
+## Creating list of non-unique tweet_id
+
+```{r}
+non_unique_tweets_wc <- data_cockroach %>%
+  group_by(tweet_id) %>%
+  dplyr::add_count(tweet_id) %>%
+  group_by(n) %>%
+  #dplyr::count(n)
+  filter(n>1)
+```
+
+## Deleting non-unique tweet_id
+
+```{r}
+data_cockroach <- anti_join(data_cockroach, non_unique_tweets_wc)
+```
+
+## Filltering out repeating tweets
+
+```{r}
+non_repeating_tweets_wc <- data_cockroach %>%
+  group_by(author_id,text) %>%
+  dplyr::add_count(author_id,text) %>%
+  filter(n == 1)
+```
+
+## Making table of non-repeating tweets
+
+```{r}
+data_cockroach <- right_join(data_cockroach,non_repeating_tweets_wc)
+data_cockroach <- subset(data_cockroach, select = -c(n))
+```
+
+## Tweets only for US and CA
+
+```{r}
+data_cockroach <- filter(data_cockroach, osm_address.country_code == 'us'| osm_address.country_code == 'ca')
+```
+
+## Creating a corpus
+
+```{r}
+data_idrow_cockroach <- tibble::rowid_to_column(data_cockroach, "doc_id")
+docs_cockroach <- Corpus(DataframeSource(data_idrow_cockroach))
+```
+
+
+## Convert to minuscule
+
+```{r}
+docs1_cockroach <- tm_map(docs_cockroach, content_transformer(tolower))
+```
+
+## Delete punctuations
+
+```{r}
+docs2_cockroach <- tm_map(docs1_cockroach, removePunctuation)
+```
+
+## Delete stopwords
+
+```{r}
+docs3_cockroach <- tm_map(docs2_cockroach, removeWords, stopwords("english"))
+```
+
+## Remove numbers
+
+```{r}
+docs4_cockroach <- tm_map(docs3_cockroach, removeNumbers)
+```
+
+## Eliminate extra white spaces
+
+```{r}
+docs5_cockroach <- tm_map(docs4_cockroach, stripWhitespace)
+```
+
+## Text lemmatization
+
+```{r}
+docs6_cockroach <- tm_map(docs5_cockroach, content_transformer(lemmatize_words))
+```
+
+## Generate TF-IDF matrix
+
+```{r}
+dtm_cockroach <- TermDocumentMatrix(docs6_cockroach)
+```
+
+## Inspect TermDocumentMatrix
+
+```{r}
+inspect(dtm_cockroach)
+```
+
+## Generating a data frame of words sorted by frequency (from highest to lowest)
+
+```{r}
+words_cockroach <- sort(row_sums(dtm_cockroach,na.rm = T),decreasing=TRUE) 
+df_cockroach <- data.frame(word = names(words_cockroach),freq=words_cockroach)
+```
+
+## Generating word cloud
+
+```{r}
+par(mar = c(0,0,0,0)); set.seed(1234)
+wordcloud(words = df_cockroach$word, freq = log2(df_cockroach$freq), min.freq = 1,
+          max.words=75,scale = c(1.2,0.01), random.order=FALSE, rot.per=0.35, 
+          colors=brewer.pal(7, "Dark2"))
+
+```
+## Amount of each of emotions in dataset coming from ML dataset
+
+```{r}
+cockroach_emotions = readr::read_csv('~/Twitter/cockroach.csv')
+
+emotions_cockroach <- cockroach_emotions %>%
+  transmute(label = str_to_title(label)) %>%
+  group_by(label) %>%
+  dplyr::summarise(number = dplyr::n(), .groups = "drop")
+
+emotions_plot <- emotions_cockroach %>%
+  ggplot(aes(x = label, y = number)) +
+  geom_col() +
+  labs(title = "Distribution of emotions — cockroach",
+       x = "Emotion", y = "Amount of tweets") +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 10),
+    axis.text.y = element_text(size = 10),
+    plot.title  = element_text(hjust = 0.5, size = 12)
+  ) +
+  scale_y_continuous(
+    labels = scales::label_number(scale_cut = scales::cut_short_scale(), accuracy = 1)
+  )
+emotions_plot
+```
+
+
+# Part II: Analazying signal
+
+## Making color palette
+
+```{r}
+colors <- c('Jan' = '#8EE5EE','Feb' = '#7AC5CD','Mar' = '#76EE00' ,'Apr' = '#66CD00','May' = '#458B00','Jun' = '#FFFF00','Jul' = '#EEEE00','Aug' = '#CDCD00','Sep' = '#EEC591','Oct' = '#CDAA7D','Nov' = '#8B7355','Dec' = '#98F5FF')
+colors_2 <- c('1' = '#8EE5EE','2' = '#7AC5CD','3' = '#76EE00' ,'4' = '#66CD00','5' = '#458B00','6' = '#FFFF00','7' = '#EEEE00','8' = '#CDCD00','9' = '#EEC591','10' = '#CDAA7D','11' = '#8B7355','12' = '#98F5FF')
+```
+
+## Importing table of tweets (Please adjust file path in however way is appropriate)
+
+```{r}
+cockroach_tweets = readr::read_csv('~/Twitter/Cockroach/tweet_table_cockroach_geo_timezone.csv')
+```
+
+## Removing all rows from table of tweets that lack coordinates
+
+```{r}
+cockroach_tweets <- cockroach_tweets[!(is.na(cockroach_tweets$lat) | cockroach_tweets$lat==""),]
+```
+
+## Creating list of non-unique tweet_id
+
+```{r}
+non_unique_tweets <- cockroach_tweets %>%
+  group_by(tweet_id) %>%
+  dplyr::add_count(tweet_id) %>%
+  group_by(n) %>%
+  #dplyr::count(n)
+  filter(n>1)
+non_unique_tweets
+```
+
+## Deleting non-unique tweet_id
+
+```{r}
+cockroach_tweets <- anti_join(cockroach_tweets, non_unique_tweets)
+```
+
+## Distrubution of tweets by text
+
+```{r}
+counts_by_text <- cockroach_tweets %>%
+  group_by(text) %>%
+  dplyr::count(text) %>%
+  group_by(n) %>%
+  dplyr::count(n)
+
+counts_by_text
+```
+
+## Distrubution of tweets by author_id
+
+```{r}
+counts_by_author_id <- cockroach_tweets %>%
+  group_by(author_id) %>%
+  dplyr::count(author_id) %>%
+  group_by(n) %>%
+  dplyr::count(n)
+counts_by_author_id
+```
+
+## Distrubution of tweets by author_id and text
+
+```{r}
+counts_by_author_id_and_text <- cockroach_tweets %>%
+  group_by(author_id,text) %>%
+  dplyr::count(text,author_id) %>%
+  group_by(n) %>%
+  dplyr::count(n)
+counts_by_author_id_and_text
+```
+
+## Distrubution of tweets by author_id and text - visualization
+
+```{r}
+counts_by_author_id_and_text %>%
+  ggplot(aes(x =(n), y = log(nn))) +
+  geom_point() +
+  scale_x_continuous(breaks = seq(0, 1500, by = 100)) +
+  xlab("Number of tweet copies")+
+  ylab('Tweets quantity')+
+  ggtitle('Distrubution of tweets by author_id and text')+
+  theme_minimal()+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+## Distrubution of tweets by author_id - visualization
+
+```{r}
+counts_by_author_id %>%
+  ggplot(aes(x =(n), y = log(nn))) +
+  geom_point() +
+  scale_x_continuous(breaks = seq(0, 6300, by = 500)) +
+  xlab("Number of tweet copies")+
+  ylab('Number of authors')+
+  ggtitle('Distrubution of tweets by author_id')+
+  theme_minimal()+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+## Distrubution of tweets by text - visualization
+
+```{r}
+counts_by_text %>%
+  ggplot(aes(x =(n), y = log(nn))) +
+  geom_point() +
+  scale_x_continuous(breaks = seq(0, 1500, by = 100)) +
+  xlab("Number of tweet copies")+
+  ylab('Tweets quantity')+
+  ggtitle('Distrubution of tweets by text')+
+  theme_minimal()+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+## Filltering out repeating tweets
+
+```{r}
+non_repeating_tweets <- cockroach_tweets %>%
+  group_by(author_id,text) %>%
+  dplyr::add_count(author_id,text) %>%
+  filter(n == 1)
+```
+
+## Making table of non repeating tweets
+
+```{r}
+cockroach_tweets <- right_join(cockroach_tweets,non_repeating_tweets)
+cockroach_tweets <- subset(cockroach_tweets, select = -c(n))
+```
+
+## Tweets only for USA and CA
+
+```{r}
+cockroach_tweets <- filter(cockroach_tweets, osm_address.country_code == 'us'| osm_address.country_code == 'ca')
+```
+
+## Counts of number of tweets for each date
+
+```{r}
+Temporal<-cockroach_tweets %>% 
+  group_by(FullDate=date(new_time)) %>% 
+  mutate() %>%
+  tally(name="TweetCount")
+head(Temporal)
+```
+
+## Deleting rows including repeating words and problematic authors of tweets
+
+```{r}
+list_of_words <- c(".etsy.|.ebay.|.store.")
+cockroach_tweets <- cockroach_tweets %>%
+  filter(!str_detect(text,  regex(list_of_words, ignore_case = TRUE))) %>%
+  filter(!author_id == 1874470014) %>% #problematic author
+  filter(!author_id == 2739564603) %>% #problematic author
+  filter(!author_id == 1245954055) #problematic author
+```
+
+## Plotting data
+
+```{r}
+ggplot(Temporal, aes(x=FullDate, y=(TweetCount))) + 
+  geom_line()+
+  scale_x_date(date_breaks = "12 months", date_labels = "%m-%Y")+
+  theme_minimal()+
+   theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5))+
+    xlab("Date")+
+    ylab('Count')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Plotting with log scale
+
+```{r}
+ggplot(Temporal, aes(x=FullDate, y=log10(TweetCount))) + 
+  geom_line()+
+  scale_x_date(date_breaks = "12 months", date_labels = "%m-%Y", name = "Date")+
+  theme_minimal()+
+   theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5))+
+    xlab("Month")+
+    ylab('Log10 count')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Plotting witha log scale from 2011
+
+```{r}
+Temporal %>% 
+  filter(FullDate> "2010-12-31") %>% 
+ggplot(., aes(x=FullDate, y=log10(TweetCount))) + 
+  geom_line()+ 
+  scale_x_date(breaks = seq(as.Date("2011-01-01"), as.Date("2023-01-01"), by="6 months"), date_labels = "%b-%Y")+
+  theme_minimal()+
+   theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5))+
+    xlab("Date")+
+    ylab('Log10 count')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Adding all dates (if not tweet=0 count)
+
+```{r}
+All_dates<-data.frame(dateall=seq(ymd('2007-01-01'),ymd('2022-12-31'), by = '1 day'))
+
+TweetCountAlldates<-All_dates %>%
+  left_join(Temporal, by=c("dateall"="FullDate")) %>% 
+  dplyr::rename("FullDate"="dateall") %>% 
+  replace_na(list(TweetCount =0)) # repalce NAs for 0
+```
+
+
+## Plotting
+
+```{r}
+TweetCountAlldates %>% 
+  filter(FullDate> "2010-12-31") %>% 
+  ggplot(., aes(x=FullDate, y=log10(TweetCount))) + 
+    geom_line()+ 
+    scale_x_date(breaks = seq(as.Date("2011-01-01"), as.Date("2023-01-01"), by="6 months"), date_labels = "%b-%Y")+
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5))+
+    xlab("Date")+
+    ylab('Log10 count')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Transforming dates to one year
+
+```{r}
+TweetCountAlldates_forplot<-TweetCountAlldates %>% 
+  filter(FullDate> "2010-12-31") %>% 
+  mutate(TweetYear=year(FullDate),
+         TweetMonth=month(FullDate),
+         TweetYearDay=yday(FullDate),
+         fulldatetime=as_datetime(FullDate),
+         datetime_fixedyear=lubridate::make_datetime(2000, month(fulldatetime), day(fulldatetime), hour(fulldatetime), minute(fulldatetime), second(fulldatetime))) %>%
+  group_by(TweetYear) %>%
+  add_tally(name = 'year_sum', TweetCount) %>%
+  ungroup() %>%
+  group_by(TweetYear,TweetMonth) %>%
+  add_tally(name = 'month_sum', TweetCount) %>% 
+  ungroup() %>%
+  mutate(monthly_percent_in_year = ((month_sum/year_sum)*100)) %>%
+  mutate(daily_percent_in_year = ((TweetCount/year_sum)*100))
+        
+```
+
+## Plotting one line per year
+
+```{r}
+ggplot(TweetCountAlldates_forplot, aes(x=datetime_fixedyear, y=TweetCount, color = as.factor(TweetYear))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    scale_color_viridis(option = "D", discrete = TRUE, name = "Year")+
+    xlab("Month")+
+    ylab('Count')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Plotting one line per year normalized
+
+```{r}
+ggplot(TweetCountAlldates_forplot, aes(x=datetime_fixedyear, y=daily_percent_in_year, color = as.factor(TweetYear))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    scale_color_viridis(option = "D", discrete = TRUE,name = "Year")+
+    xlab("Month")+
+    ylab('Percentage of tweets in year')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Plotting one line per year with log scale
+
+```{r}
+ggplot(TweetCountAlldates_forplot, aes(x=datetime_fixedyear, y=log10(TweetCount+1), color = as.factor(TweetYear))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    scale_color_viridis(option = "D", discrete = TRUE,name = "Year")+
+    xlab("Month")+
+    ylab('Count[log10+1]')+
+    ggtitle('Amount of tweets each year for cockroach')
+    
+```
+
+## Plotting one line per year with log scale normalized
+
+```{r}
+ggplot(TweetCountAlldates_forplot, aes(x=datetime_fixedyear, y=log10(daily_percent_in_year+1), color = as.factor(TweetYear))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    scale_color_viridis(option = "D", discrete = TRUE,name = "Year")+
+    xlab("Month")+
+    ylab('Count[log10+1]')+
+    ggtitle('Amount of tweets each year for cockroach nortmalized') +
+    theme(axis.title = element_text(size = 20),axis.text = element_text(size = 13),legend.text = element_text(size = 10),legend.title = element_text(size = 15)) +
+    geom_smooth(span = .4)
+```
+
+## Plotting one facet per year with log scale normalized
+
+```{r}
+ggplot(TweetCountAlldates_forplot, aes(x=datetime_fixedyear, y=log10(daily_percent_in_year), color = as.factor(TweetYear))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    scale_color_viridis(option = "D", discrete = TRUE,name = "Year")+
+    xlab("Month")+
+    ylab('Log10 Count')+
+    ggtitle('cockroach prefiltering')+
+    facet_wrap(~TweetYear,ncol=12)
+```
+
+## Plotting bar plot for all time
+
+```{r}
+ggplot(TweetCountAlldates_forplot) + aes(x = lubridate::floor_date(FullDate, "month") , y=TweetCount, fill=as.factor(TweetMonth)) + 
+  geom_bar(stat="identity")+
+  scale_fill_manual(values = colors_2, name = "Month", labels = c("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan"))+
+  xlab("date")+
+  scale_x_date(date_breaks = "year", date_labels =  "%Y",) +
+  theme(axis.text.x = element_text(angle=60, hjust = 1), plot.title = element_text(hjust = 0.5))+
+  xlab("Year")+
+  ylab('Count')+
+  ggtitle('cockroach prefiltering')+
+  theme_minimal()
+```
+
+## Plotting bar plot for all time normalized
+
+```{r}
+ggplot(TweetCountAlldates_forplot) + aes(x = lubridate::floor_date(FullDate, "month") , y=daily_percent_in_year, fill=as.factor(TweetMonth)) + 
+  geom_bar(stat="identity")+
+  scale_fill_manual(values = colors_2, name = "Month", labels = c("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan"))+
+  xlab("date")+
+  scale_x_date(date_breaks = "year", date_labels =  "%Y") +
+  theme(axis.text.x = element_text(angle=60, hjust = 1),plot.title = element_text(hjust = 0.5))+
+  xlab("Year")+
+  ylab('Percentage of tweets in year')+
+  ggtitle('cockroach prefiltering')+
+  theme_minimal()
+```
+
+## Plotting hour of tweeting
+
+```{r}
+cockroach_tweets %>% 
+  mutate(FullDate=date(new_time)) %>%
+  filter(FullDate> "2010-12-31") %>%
+  filter(FullDate< "2022-12-31") %>%
+  mutate(month = month(new_time)) %>%
+  mutate(year = year(new_time)) %>%
+  mutate(hour_floor = floor_date(new_time, "hour")) %>%
+  mutate(hour = hour(hour_floor)) %>% 
+  group_by(year, hour) %>% 
+  tally(name = 'sum.hour') %>%
+  ggplot(aes(x = hour, y = sum.hour)) + 
+    theme_minimal()+
+    geom_bar(stat = "identity", position = "dodge", fill = "#1DA1F2", colour = "black") +
+    scale_x_continuous(breaks = seq(0, 23, 3)) +
+    labs(title = "Number of tweets sent during hours of the day for cockroach",
+        x = "Hour",
+        y = "Number of Tweets") +
+    facet_wrap(~year)+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+## Plotting days of the week of tweeting
+
+```{r}
+cockroach_tweets %>% 
+  mutate(FullDate=date(new_time)) %>%
+  filter(FullDate> "2010-12-31") %>%
+  filter(FullDate< "2022-12-31") %>%
+  mutate(month = month(new_time)) %>%
+  mutate(year = year(new_time)) %>%
+  mutate(weekday = weekdays(new_time, abbreviate = TRUE)) %>%
+  group_by(year, weekday) %>% 
+  tally(name = 'sum.days') %>% 
+  ggplot(aes(
+  x = factor(weekday, level = c('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat','Sun')), 
+  y = sum.days)) + 
+  geom_col(fill = "#1DA1F2", colour = "black") +
+  labs(title = "Number of tweets sent during days of the week",
+       x = "Day of the Week",
+       y = "Number of Tweets") +
+  theme_minimal()+
+  facet_wrap(~year) +
+  theme(legend.position = "none")+
+  theme(axis.text.x = element_text(angle=60, hjust = 1),plot.title = element_text(hjust = 0.5))
+```
+
+## One line for all years without log
+
+```{r}
+TweetCountAlldates_forplot %>%
+  ungroup() %>% 
+  filter(datetime_fixedyear != as.POSIXct('2000-02-29', tz='GMT')) %>%
+  group_by(datetime_fixedyear) %>% 
+  tally(name = 'SumTweetCount', TweetCount) %>% 
+ggplot(aes(x=datetime_fixedyear, y=(SumTweetCount))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    xlab("Month")+
+    ylab('Sum of counts')+
+    ggtitle('Amount of tweets summed to one year for cockroach')+
+    theme(axis.title = element_text(size = 20),axis.text = element_text(size = 13)) +
+    geom_smooth(span = .4)
+```
+
+## One line for all years with log
+
+```{r}
+TweetCountAlldates_forplot %>%
+  ungroup() %>% 
+  filter(datetime_fixedyear != as.POSIXct('2000-02-29', tz='GMT')) %>%
+  group_by(datetime_fixedyear) %>% 
+  tally(name = 'SumTweetCount', TweetCount) %>% 
+ggplot(aes(x=datetime_fixedyear, y=log10(SumTweetCount))) + 
+    geom_line()+ 
+    scale_x_datetime(breaks ="1 month", date_labels = "%b") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    xlab("Month")+
+    ylab('Sum of counts[log10]')+
+    ggtitle('Amount of tweets summed to one year for cockroach')+
+    theme(axis.title = element_text(size = 20),axis.text = element_text(size = 13)) +
+    geom_smooth(span = .4)
+```
+
+## Amount of tweets per year
+
+```{r}
+data_cockroach <- data_cockroach %>%
+  mutate(
+    .dt  = ymd_hms(new_time, tz = "UTC", quiet = TRUE),
+    year = year(.dt)
+  ) %>%
+  select(-.dt)
+
+tweets_per_year <- data_cockroach %>% dplyr::count(year)
+tweets_per_year
+```
+
+```{r}
+tweets_per_year %>%
+  ggplot(aes(x = year, y = n)) +
+  geom_col() +
+  #scale_x_continuous(breaks = seq(0, 1500, by = 100)) +
+  xlab("Year")+
+  ylab('Number of tweets')+
+  ggtitle('The distribution of tweets per year')+
+  theme_minimal()+
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+## Making dataset for seassonal decomposition by month
+
+```{r}
+df_seasonal <- subset(TweetCountAlldates_forplot, select = c('TweetYear', 'TweetMonth', 'month_sum')) %>%
+unique()
+df_seasonal
+```
+
+## Decomposition
+
+```{r}
+cockroach_tsibble <- df_seasonal %>%
+  transmute(
+    Month       = tsibble::yearmonth(sprintf("%d-%02d", TweetYear, TweetMonth)),
+    TweetsMonth = as.numeric(month_sum)
+  ) %>%
+  complete(Month = seq(min(Month), max(Month), by = 1),
+           fill = list(TweetsMonth = 0)) %>%
+  as_tsibble(index = Month)
+
+# X-11 decomposition via X-13-ARIMA-SEATS
+x11_dcmp_cockroach <- cockroach_tsibble |>
+  model(x11 = X_13ARIMA_SEATS(TweetsMonth ~ x11())) |>
+  components()
+
+autoplot(x11_dcmp_cockroach) +
+  labs(title = "Decomposition X11 for Cockroach") +
+  theme_minimal()
+```
+
+## Seasonal amplitude
+
+```{r}
+# Plot seasonal subseries amplitude
+x11_dcmp_cockroach |>
+  gg_subseries(seasonal) +
+  aes(x = as.numeric(year(Month))) +
+  scale_x_continuous(breaks = c(2011, 2016, 2022)) +
+  labs(title = "Change of seasonal sub-series for Cockroach",
+       x = "Year", y = "Seasonal amplitude") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+        plot.title = element_text(hjust = 0.5))
+```
+
+## Making map latitiude vs time
+
+```{r}
+cockroach_tweets %>%
+ggplot(aes(x=new_time, y=lat)) + 
+    geom_point() +
+    scale_x_datetime(breaks ="1 year", date_labels = "%Y") +
+    theme_minimal()+
+    theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust=1), plot.title = element_text(hjust = 0.5)) +
+    xlab("Time")+
+    ylab('Latitude')+
+    ggtitle('cockroach prefiltering')
+```
+
+## Heatmap of amount of tweets on map
+
+```{r}
+cockroach_tweets_usa <- cockroach_tweets %>%
+  mutate(rounded_long = round(long, digits = 0)) %>%
+  mutate(rounded_lat = round(lat, digits = 0)) %>%
+  dplyr::count(rounded_long, rounded_lat, sort = TRUE) %>%
+  mutate(log10 = log10(n))
+cockroach_tweets_usa
+usa_heatmap <- cockroach_tweets_usa %>%
+complete(rounded_long, nesting(rounded_lat), fill = list(log10 = 0)) %>% 
+ggplot(aes(x = rounded_long, y = rounded_lat, fill = log10)) +
+geom_tile() +
+  scale_fill_viridis()+
+  xlim(-130,-55)+
+  ylim(25,60)+
+theme_minimal()+
+theme(plot.title = element_text(hjust = 0.5))+
+ggtitle("Cockroach")+
+xlab("Longitude")+
+ylab("Latitude")
+show(usa_heatmap)
+```
+
+## Getting map borders for North America
+
+```{r}
+register_stadiamaps('625ef0ec-2f06-4711-aaa1-661c73460641' ,write = TRUE)
+map_bounds <- c(-130, 20, -55, 60)
+coords.map <- get_stadiamap(map_bounds, zoom = 5, maptype = "stamen_toner_lite")
+coords.map <- ggmap(coords.map, extent="device", legend="none")
+coords.map
+```
+
+## Plotting data on map as a density2d
+
+```{r}
+coords.map <- coords.map +
+  stat_density_2d(data=cockroach_tweets,aes(x=long, y=lat,fill = ..level.., alpha=..level..), geom="polygon")+
+  scale_fill_gradientn(colours=rev(brewer.pal(7, "Spectral")))+
+  facet_wrap(vars(lubridate::month(new_time, label = TRUE, abbr = FALSE)))
+coords.map
+```
+
+## Heatmap of peaks of seasonal signal from decemospition with marked highest value for each year
+
+```{r}
+# Convert components object to a plain tibble
+comp <- x11_dcmp_cockroach %>% as_tibble()
+
+# Detect index (time) column and the seasonal column, robustly
+idx_col <- names(comp)[vapply(comp, function(x) inherits(x, c("yearmonth","Date","POSIXct","POSIXt")), logical(1))][1]
+stopifnot(!is.na(idx_col))
+seas_col <- intersect(c("seasonal","season","season_year","seasonal_component"), names(comp))[1]
+stopifnot(!is.na(seas_col))
+
+# Build Year × Month table from the seasonal component (X-11)
+df_monthly <- comp %>%
+  transmute(
+    Year  = year(.data[[idx_col]]),
+    Mnum  = month(.data[[idx_col]]),
+    Mabbr = factor(Mnum, levels = 1:12, labels = month.abb),
+    Value = as.numeric(.data[[seas_col]])   # seasonal amplitude
+  )
+
+# Primary seasonal peak per Year (tie-break: earliest month)
+peaks <- df_monthly %>%
+  group_by(Year) %>%
+  filter(Value == max(Value, na.rm = TRUE)) %>%
+  slice_min(order_by = Mnum, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Heatmap (seasonal component) + peak rings
+yrs <- sort(unique(df_monthly$Year))
+
+p_cockroach_seasonal <- ggplot(df_monthly, aes(x = Year, y = Mabbr, fill = Value)) +
+  geom_tile() +
+  geom_point(
+    data = peaks,
+    aes(x = Year, y = Mabbr),
+    shape = 21, size = 4.5, stroke = 1.2, fill = NA, color = "white"
+  ) +
+  scale_fill_viridis_c(option = "C", name = "Seasonal") +
+  scale_x_continuous(breaks = yrs, labels = as.character(yrs), expand = c(0, 0)) +
+  labs(title = "Cockroach — seasonal component heatmap (X-11)",
+       x = "Year", y = "Month") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+
+p_cockroach_seasonal
+```
+
+
+# Part III: GBIF data (iNaturalist)
+
+## Loading data
+
+```{r}
+cockroach_GBIF = readr::read_tsv('~/Twitter/Cockroach/GBIF_cockroach.csv')
+cockroach_GBIF
+```
+
+## Amount of tweets per year
+
+```{r}
+tweets_per_year_GBIF <- cockroach_GBIF %>% 
+dplyr::count(year = year(eventDate))
+tweets_per_year_GBIF
+```
+
+```{r}
+tweets_per_year_GBIF %>%
+  ggplot(aes(x = year, y = n)) +
+  geom_point() +
+  xlim(2000, 2022) +
+  xlab("Year")+
+  ylab('Number of tweets')+
+  ggtitle('The distribution of tweets per year')+
+  theme_minimal()+
+  theme(plot.title = element_text(hjust = 0.5))
+  
+```
+
+## Making dataset for seassonal decomposition by month
+
+```{r}
+Dataset_cockroach_GBIF <- cockroach_GBIF %>%
+  group_by(Date = date(eventDate)) %>% 
+  add_tally(name="TweetCount") %>%
+  ungroup() %>%
+  group_by(year,month) %>%
+  add_tally(name = 'month_sum', TweetCount) %>% 
+  ungroup() %>%
+  mutate(TweetYear = year(Date)) %>%
+  mutate(TweetMonth = month(Date)) %>%
+  filter(as.Date("2011-01-01") < Date & Date < as.Date("2023-01-01"))
+Dataset_cockroach_GBIF
+```
+
+## Decomposition X11 for Cockroach GBIF
+
+```{r}
+# 1) Monthly table used by the decomposition
+#    (adjust column names here if yours differ)
+df_seasonal_GBIF <- Dataset_cockroach_GBIF %>%
+  transmute(
+    TweetYear  = as.integer(TweetYear),
+    TweetMonth = as.integer(TweetMonth),
+    month_sum  = as.numeric(month_sum)
+  ) %>%
+  distinct() %>%
+  arrange(TweetYear, TweetMonth)
+
+# 2) Regular monthly tsibble (fill any missing months with 0)
+cockroach_tsibble_GBIF <- df_seasonal_GBIF %>%
+  transmute(
+    Month = tsibble::yearmonth(sprintf("%d-%02d", TweetYear, TweetMonth)),
+    ObservationMonth = tidyr::replace_na(month_sum, 0)
+  ) %>%
+  as_tsibble(index = Month) %>%
+  tsibble::fill_gaps(ObservationMonth = 0)
+
+# 3) X-11 decomposition via X-13-ARIMA-SEATS
+x11_dcmp_cockroach_GBIF <- cockroach_tsibble_GBIF |>
+  model(x11 = X_13ARIMA_SEATS(ObservationMonth ~ x11())) |>
+  components()
+
+# 4) Plot
+autoplot(x11_dcmp_cockroach_GBIF) +
+  labs(title = "Decomposition X11 for Cockroach GBIF") +
+  theme_minimal()
+```
+
+
+## Heatmap of amount of tweets on map
+
+```{r}
+cockroach_tweets_usa_GBIF <- Dataset_cockroach_GBIF %>%
+  mutate(rounded_long = round(decimalLongitude, digits = 0)) %>%
+  mutate(rounded_lat = round(decimalLatitude, digits = 0)) %>%
+  dplyr::count(rounded_long, rounded_lat, sort = TRUE) %>%
+  mutate(log10 = log10(n))
+cockroach_tweets_usa
+usa_heatmap_GBIF <- cockroach_tweets_usa_GBIF %>%
+complete(rounded_long, nesting(rounded_lat), fill = list(log10 = 0)) %>% 
+ggplot(aes(x = rounded_long, y = rounded_lat, fill = log10)) +
+geom_tile() +
+  scale_fill_viridis()+
+  xlim(-130,-55)+
+  ylim(25,60)
+show(usa_heatmap_GBIF)
+```
+
+## Getting map borders for North America
+
+```{r}
+map_bounds <- c(-130, 20, -55, 60)
+coords.map_GBIF <- get_stadiamap(map_bounds, zoom = 5, maptype = "stamen_toner_lite")
+coords.map_GBIF <- ggmap(coords.map_GBIF, extent="device", legend="none")
+coords.map_GBIF
+```
+
+## Plotting data on map as a density2d
+
+```{r}
+coords.map_GBIF <- coords.map_GBIF +
+  stat_density_2d(data=Dataset_cockroach_GBIF,aes(x=decimalLongitude, y=decimalLatitude,fill = ..level.., alpha=..level..), geom="polygon")+
+  scale_fill_gradientn(colours=rev(brewer.pal(7, "Spectral")))+
+  facet_wrap(vars(month(eventDate)))
+coords.map_GBIF
+```
