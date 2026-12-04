@@ -1,0 +1,367 @@
+---
+title: "Emotion analysis for Figure 6 and Figures S16–S18"
+output: html_document
+params:
+  data_root: "data"
+  output_dir: "results/S16-S18"
+  enrichment_cohort: "all_scores"
+  first_year: 2011
+  last_year: 2022
+---
+
+Knit with the four dated tweet tables and their corresponding seven-class emotion CSVs in `data_root`. The output tables record the number of posts at each filtering step and the denominator for each percentage. The default enrichment test uses the pooled label exports for panels A–D. Set `enrichment_cohort` to `filtered` to use the matched, filtered posts described in the Methods. The annual and sensitivity panels always use the dated, filtered posts.
+
+## Inputs and sample counts
+
+```{r setup, include=FALSE}
+required <- c("dplyr", "ggplot2", "knitr", "rmarkdown")
+missing <- required[!vapply(required, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) stop("Install these packages first: ", paste(missing, collapse = ", "))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                     fig.width = 9, fig.height = 6, dpi = 140)
+library(ggplot2)
+```
+
+```{r configuration, results="hide"}
+data_root <- path.expand(params$data_root)
+years_keep <- seq.int(params$first_year, params$last_year)
+stopifnot(length(years_keep) > 0, params$first_year <= params$last_year)
+output_dir <- path.expand(params$output_dir)
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+species_names <- c("Cockroach", "Cricket", "Monarch", "Mosquito")
+folders <- c("Cockroach", "Crickets", "Monarch", "Mosquito")
+tweet_files <- c("tweet_table_cockroach_geo_timezone.csv",
+                 "tweet_table_crickets_geo_timezone.csv",
+                 "tweet_table_monarch_geo_timezone.csv",
+                 "tweet_table_mosquito_geo_timezone.csv")
+emotion_files <- c("cockroach.csv", "cricket.csv", "monarch.csv", "mosquito.csv")
+# Use the flat export if present, otherwise the original taxon subdirectory.
+resolve_input <- function(filename, folder) {
+  candidates <- c(file.path(data_root, filename), file.path(data_root, folder, filename))
+  found <- candidates[file.exists(candidates)]
+  if (!length(found)) stop("Input missing. Checked: ", paste(candidates, collapse = "; "))
+  found[1]
+}
+input_files <- data.frame(
+  species = species_names,
+  tweets = mapply(resolve_input, tweet_files, folders, USE.NAMES = FALSE),
+  emotions = mapply(resolve_input, emotion_files, folders, USE.NAMES = FALSE)
+)
+emotion_names <- c("anger", "disgust", "fear", "joy", "neutral", "sadness", "surprise")
+selected_emotions <- list(Cockroach = c("disgust", "fear", "surprise"),
+                         Cricket = c("anger", "joy", "neutral"),
+                         Monarch = c("fear", "joy", "neutral"),
+                         Mosquito = c("anger", "fear", "neutral"))
+# This is the exact expression and author list from the earlier plotting code.
+# The dots are regex wildcards. Changing this changes the analysed cohort.
+commercial_regex <- ".etsy.|.ebay.|.store."
+excluded_authors <- c("1874470014", "2739564603", "1245954055")
+score_tolerance <- 1e-8
+probability_sum_tolerance <- 1e-4
+relative_threshold <- 0.50
+emotion_colours <- c(anger = "#C94538", disgust = "#7F6B28", fear = "#8057A6",
+                     joy = "#D49C00", neutral = "#617078", sadness = "#287BA7",
+                     surprise = "#009E85")
+base_theme <- theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        axis.text.x = element_text(angle = 45, hjust = 1), legend.box = "vertical")
+```
+
+```{r input-and-validation, results="asis"}
+read_columns <- function(path, columns, required_columns = columns) {
+  header <- names(utils::read.csv(path, nrows = 0, check.names = FALSE))
+  absent <- setdiff(required_columns, header)
+  if (length(absent)) stop(basename(path), " lacks columns: ", paste(absent, collapse = ", "))
+  classes <- ifelse(header %in% columns, "character", "NULL")
+  utils::read.csv(path, colClasses = classes, check.names = FALSE,
+                  stringsAsFactors = FALSE, na.strings = c("", "NA"),
+                  comment.char = "", fileEncoding = "UTF-8")
+}
+
+score_rows <- function(scores) {
+  scores <- as.matrix(scores)
+  storage.mode(scores) <- "double"
+  valid <- rowSums(!is.finite(scores) | scores < 0 | scores > 1) == 0 &
+    abs(rowSums(scores) - 1) <= probability_sum_tolerance
+  safe <- scores
+  safe[!valid, ] <- 0
+  winner <- max.col(safe, ties.method = "first")
+  highest <- safe[cbind(seq_len(nrow(safe)), winner)]
+  remaining <- safe
+  remaining[cbind(seq_len(nrow(safe)), winner)] <- -Inf
+  second <- apply(remaining, 1, max)
+  tied <- abs(highest - second) <= score_tolerance
+  # Avoid division for the decision, including the legitimate second = 0 case.
+  pass <- valid & !tied & highest + score_tolerance >= (1 + relative_threshold) * second
+  relative_gap <- (highest - second) / second
+  relative_gap[valid & second == 0] <- Inf
+  relative_gap[!valid] <- NA_real_
+  highest[!valid] <- second[!valid] <- NA_real_
+  data.frame(valid_scores = valid, tied = valid & tied,
+             top_emotion = ifelse(valid & !tied, emotion_names[winner], NA_character_),
+             top_score = highest, second_score = second,
+             absolute_gap = highest - second, relative_gap = relative_gap,
+             passes_50 = pass)
+}
+
+prepare_species <- function(tweet_path, emotion_path, species_name) {
+  tweets <- read_columns(tweet_path, c("tweet_id", "author_id", "text", "lat",
+                                        "osm_address.country_code", "new_time"))
+  audit <- data.frame(species = character(), step = character(), n = integer())
+  record_step <- function(label, n) {
+    audit[nrow(audit) + 1, ] <<- list(species_name, label, as.integer(n))
+  }
+  record_step("Input tweet rows", nrow(tweets))
+  tweets <- tweets[!is.na(tweets$lat) & nzchar(tweets$lat), , drop = FALSE]
+  record_step("Latitude present", nrow(tweets))
+  repeated_id <- duplicated(tweets$tweet_id) | duplicated(tweets$tweet_id, fromLast = TRUE)
+  tweets <- tweets[!repeated_id & !is.na(tweets$tweet_id), , drop = FALSE]
+  record_step("Remove all repeated tweet IDs and missing IDs", nrow(tweets))
+  repeated_pair <- duplicated(tweets[c("author_id", "text")]) |
+    duplicated(tweets[c("author_id", "text")], fromLast = TRUE)
+  tweets <- tweets[!repeated_pair & !is.na(tweets$author_id) & !is.na(tweets$text), , drop = FALSE]
+  record_step("Remove all repeated author plus text pairs and missing keys", nrow(tweets))
+  tweets <- tweets[tolower(tweets$osm_address.country_code) %in% c("us", "ca"), , drop = FALSE]
+  record_step("US or Canada", nrow(tweets))
+  tweets <- tweets[!grepl(commercial_regex, tweets$text, ignore.case = TRUE, perl = TRUE), , drop = FALSE]
+  record_step("Legacy commercial text expression", nrow(tweets))
+  tweets <- tweets[!tweets$author_id %in% excluded_authors, , drop = FALSE]
+  record_step("Legacy account exclusions", nrow(tweets))
+  # new_time in the archived tables is ISO YYYY-MM-DD... . Preserve its calendar
+  # date as stored; its trailing Z alone does not establish how it was produced.
+  iso <- grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}($|[T ])", tweets$new_time)
+  dates <- suppressWarnings(as.Date(substr(tweets$new_time, 1, 10), format = "%Y-%m-%d"))
+  invalid_date <- is.na(tweets$new_time) | !iso | is.na(dates)
+  record_step("Missing or invalid stored dates", sum(invalid_date))
+  tweets$year <- as.integer(format(dates, "%Y"))
+  tweets <- tweets[!invalid_date & tweets$year %in% years_keep, , drop = FALSE]
+  record_step("Analysis year range", nrow(tweets))
+  if (!nrow(tweets)) stop(species_name, ": no tweets left in the requested years.")
+
+  header <- names(utils::read.csv(emotion_path, nrows = 0, check.names = FALSE))
+  use_id <- "tweet_id" %in% header
+  join_key <- if (use_id) "tweet_id" else "text"
+  emotion <- read_columns(emotion_path, c(join_key, "label", emotion_names))
+  record_step("Input emotion rows", nrow(emotion))
+  emotion <- emotion[!is.na(emotion[[join_key]]) &
+                       emotion[[join_key]] %in% tweets[[join_key]], , drop = FALSE]
+  for (column in emotion_names) emotion[[column]] <- suppressWarnings(as.numeric(emotion[[column]]))
+  emotion$label <- tolower(trimws(emotion$label))
+  # Repeated identical text can share a prediction only if every saved score and
+  # label agree. No pairing by row number or arbitrary duplicate occurrence.
+  emotion <- unique(emotion[c(join_key, "label", emotion_names)])
+  conflicting <- duplicated(emotion[[join_key]]) | duplicated(emotion[[join_key]], fromLast = TRUE)
+  record_step("Keys with conflicting saved predictions", length(unique(emotion[[join_key]][conflicting])))
+  # Withhold conflicting keys rather than choose a duplicate by its row order.
+  # Their affected tweets remain in the cohort audit but have no usable scores.
+  if (any(conflicting)) warning(species_name, ": excluding ",
+                                length(unique(emotion[[join_key]][conflicting])),
+                                " keys with conflicting saved predictions; see the matching audit.")
+  emotion <- emotion[!conflicting, , drop = FALSE]
+  matched <- match(tweets[[join_key]], emotion[[join_key]])
+  record_step(paste("Predictions matched by", join_key), sum(!is.na(matched)))
+  score_data <- emotion[matched, emotion_names, drop = FALSE]
+  scored <- score_rows(score_data)
+  saved_label <- emotion$label[matched]
+  disagreements <- scored$valid_scores & !scored$tied & !is.na(saved_label) &
+    saved_label != scored$top_emotion
+  record_step("Saved labels differing from score maximum", sum(disagreements))
+  record_step("Valid complete score vectors", sum(scored$valid_scores))
+  record_step("Tied maximum scores", sum(scored$tied))
+  good <- scored$valid_scores & !scored$tied
+  record_step("Valid unique maximum classifications", sum(good))
+  if (!any(good)) stop(species_name, ": no valid, uniquely classified posts; inspect inputs and matching.")
+  record_step("Meets 50 percent relative margin", sum(scored$passes_50))
+  result <- data.frame(species = species_name, tweet_id = tweets$tweet_id,
+                       author_id = tweets$author_id, year = tweets$year,
+                       text_length = nchar(tweets$text, type = "chars"), scored)
+  list(data = result[good, , drop = FALSE], audit = audit,
+       yearly_eligible = dplyr::count(tweets, year, name = "eligible_tweets"),
+       eligible_n = nrow(tweets))
+}
+
+prepared <- lapply(seq_len(nrow(input_files)), function(i) {
+  message("Reading ", input_files$species[i], "...")
+  prepare_species(input_files$tweets[i], input_files$emotions[i], input_files$species[i])
+})
+tweets <- dplyr::bind_rows(lapply(prepared, `[[`, "data"))
+audit <- dplyr::bind_rows(lapply(prepared, `[[`, "audit"))
+utils::write.csv(audit, file.path(output_dir, "input_and_filter_audit.csv"), row.names = FALSE)
+knitr::kable(audit, caption = "Rows retained or flagged at each stated step")
+```
+
+## Figure S16. Separation of the two highest scores
+
+```{r summarise}
+save_plot <- function(plot, name, width = 18, height = 14) {
+  print(plot)
+  ggplot2::ggsave(file.path(output_dir, paste0(name, ".pdf")), plot,
+                  width = width, height = height, units = "cm", device = "pdf")
+  ggplot2::ggsave(file.path(output_dir, paste0(name, ".png")), plot,
+                  width = width, height = height, units = "cm", dpi = 300)
+  if (requireNamespace("svglite", quietly = TRUE)) {
+    ggplot2::ggsave(file.path(output_dir, paste0(name, ".svg")), plot,
+                    width = width, height = height, units = "cm", device = svglite::svglite)
+  }
+}
+percent_axis <- function(x) paste0(x, "%")
+selected_rows <- function(species, emotion) {
+  mapply(function(s, e) e %in% selected_emotions[[s]], as.character(species), as.character(emotion))
+}
+# Zero numerators are meaningful only where the relevant denominator is positive.
+retention <- dplyr::summarise(dplyr::group_by(tweets, species, top_emotion),
+                             assigned_n = dplyr::n(), passing_n = sum(passes_50),
+                             median_top_score = median(top_score),
+                             median_absolute_gap = median(absolute_gap), .groups = "drop")
+retention_grid <- expand.grid(species = species_names, top_emotion = emotion_names,
+                              stringsAsFactors = FALSE)
+retention <- dplyr::left_join(retention_grid, retention, by = c("species", "top_emotion"))
+retention$assigned_n[is.na(retention$assigned_n)] <- 0L
+retention$passing_n[is.na(retention$passing_n)] <- 0L
+retention$passing_percent <- ifelse(retention$assigned_n > 0,
+                                    100 * retention$passing_n / retention$assigned_n, NA_real_)
+utils::write.csv(retention, file.path(output_dir, "relative_margin_by_emotion.csv"), row.names = FALSE)
+retention$species <- factor(retention$species, levels = species_names)
+retention$top_emotion <- factor(retention$top_emotion, levels = emotion_names)
+chosen_retention <- retention[selected_rows(retention$species, retention$top_emotion), ]
+```
+
+```{r margin-plot, fig.width=8, fig.height=6.8}
+p_margin <- ggplot(chosen_retention, aes(top_emotion, passing_percent, fill = top_emotion)) +
+  geom_col(width = 0.7, na.rm = TRUE) +
+  geom_text(aes(label = ifelse(is.na(passing_percent), "No assignments",
+                              sprintf("%.1f%%\n%d/%d", passing_percent, passing_n, assigned_n))),
+            y = 103, size = 2.8) +
+  facet_wrap(~species, ncol = 2, scales = "free_x") +
+  scale_fill_manual(values = emotion_colours, guide = "none") +
+  scale_y_continuous(breaks = seq(0, 100, 25), limits = c(0, 115), labels = percent_axis) +
+  labs(x = NULL, y = "Assignments passing the 50% margin",
+       caption = "Labels show passing / assigned posts within each emotion.
+Pass: highest score >= 1.5 x second-highest score across all seven classes.") +
+  base_theme
+save_plot(p_margin, "Figure_S16", 20, 17)
+knitr::kable(chosen_retention[c("species", "top_emotion", "assigned_n", "passing_n", "passing_percent")], digits = 2)
+```
+
+## Figure S17. Annual distributions across seven classes
+
+```{r annual-tables}
+make_annual <- function(data, subset_name) {
+  numerator <- dplyr::count(data, species, year, top_emotion, name = "n")
+  denominator <- dplyr::count(data, species, year, name = "denominator")
+  grid <- expand.grid(species = species_names, year = years_keep,
+                       top_emotion = emotion_names, stringsAsFactors = FALSE)
+  result <- dplyr::left_join(grid, numerator, by = c("species", "year", "top_emotion"))
+  result <- dplyr::left_join(result, denominator, by = c("species", "year"))
+  result$n[is.na(result$n)] <- 0L
+  result$denominator[is.na(result$denominator)] <- 0L
+  result$percent <- ifelse(result$denominator > 0, 100 * result$n / result$denominator, NA_real_)
+  result$subset <- subset_name
+  result
+}
+annual <- rbind(make_annual(tweets, "All valid classifications"),
+                make_annual(tweets[tweets$passes_50, ], "50% relative margin"))
+annual$species <- factor(annual$species, levels = species_names)
+annual$top_emotion <- factor(annual$top_emotion, levels = emotion_names)
+annual$subset <- factor(annual$subset, levels = c("All valid classifications", "50% relative margin"))
+utils::write.csv(annual, file.path(output_dir, "yearly_emotion_distributions.csv"), row.names = FALSE)
+coverage <- dplyr::summarise(dplyr::group_by(tweets, species, year),
+                            valid_n = dplyr::n(), passing_n = sum(passes_50),
+                            users = dplyr::n_distinct(author_id), .groups = "drop")
+year_grid <- expand.grid(species = species_names, year = years_keep, stringsAsFactors = FALSE)
+coverage <- dplyr::left_join(year_grid, coverage, by = c("species", "year"))
+for (column in c("valid_n", "passing_n", "users")) coverage[[column]][is.na(coverage[[column]])] <- 0L
+eligible <- dplyr::bind_rows(lapply(seq_along(prepared), function(i) {
+  cbind(species = species_names[i], prepared[[i]]$yearly_eligible)
+}))
+coverage <- dplyr::left_join(coverage, eligible, by = c("species", "year"))
+coverage$eligible_tweets[is.na(coverage$eligible_tweets)] <- 0L
+coverage$passing_percent <- ifelse(coverage$valid_n > 0, 100 * coverage$passing_n / coverage$valid_n, NA_real_)
+coverage$scored_percent <- ifelse(coverage$eligible_tweets > 0,
+                                 100 * coverage$valid_n / coverage$eligible_tweets, NA_real_)
+utils::write.csv(coverage, file.path(output_dir, "yearly_coverage.csv"), row.names = FALSE)
+```
+
+```{r annual-distribution-plot, fig.width=10, fig.height=9.6}
+missing_years <- unique(annual[annual$denominator == 0, c("species", "year", "subset")])
+p_annual <- ggplot(annual, aes(year, percent, fill = top_emotion)) +
+  geom_col(width = 0.85, na.rm = TRUE) +
+  geom_text(data = missing_years, aes(x = year, y = 50, label = "No data"),
+            inherit.aes = FALSE, angle = 90, size = 2.4) +
+  geom_vline(xintercept = 2017.5, linetype = "dotted", colour = "black") +
+  facet_grid(species ~ subset) +
+  scale_fill_manual(values = emotion_colours, drop = FALSE) +
+  scale_x_continuous(breaks = years_keep) +
+  scale_y_continuous(labels = percent_axis) + coord_cartesian(ylim = c(0, 100)) +
+  labs(x = "Year", y = "Percentage within taxon, year and displayed subset", fill = "Emotion",
+       caption = "2017 contains both character-limit regimes. Dotted line separates 2017 from the first full later year.") +
+  base_theme
+save_plot(p_annual, "Figure_S17", 25, 24)
+```
+
+## Figure S18. Selected classes with and without the score threshold
+
+```{r annual-selected-plot, fig.width=9.6, fig.height=4.4}
+annual_chosen <- annual[selected_rows(annual$species, annual$top_emotion), ]
+p_selected <- ggplot(annual_chosen, aes(year, percent, colour = top_emotion,
+                                       linetype = subset, group = interaction(top_emotion, subset))) +
+  geom_line(linewidth = 0.45, na.rm = TRUE) + geom_point(size = 0.8, na.rm = TRUE) +
+  facet_wrap(~species, nrow = 1) + scale_colour_manual(values = emotion_colours) +
+  scale_linetype_manual(values = c("All valid classifications" = "solid", "50% relative margin" = "dashed")) +
+  scale_x_continuous(breaks = years_keep[seq(1, length(years_keep), by = 2)]) +
+  labs(x = "Year", y = "Posts in each subset (%)",
+       colour = "Emotion", linetype = "Subset") + base_theme
+save_plot(p_selected, "Figure_S18", 24, 11)
+```
+
+
+## Figure 6A–D. Emotion counts and enrichment
+
+The one-sided exact binomial test compares each class with an equal share of the seven classes. Holm adjustment covers seven tests within each taxon. The CSV records the cohort, numerator, denominator and adjusted p-value for every test.
+
+```{r emotion-enrichment}
+cohort <- match.arg(params$enrichment_cohort, c("filtered", "all_scores"))
+enrichment <- lapply(seq_along(species_names), function(i) {
+  species <- species_names[i]
+  if (cohort == "filtered") {
+    labels <- tweets$top_emotion[tweets$species == species]
+  } else {
+    # The pooled analysis reads the original CSV exports with readr's quoted-field parser.
+    scores <- readr::read_csv(input_files$emotions[i], col_select = "label",
+                              col_types = readr::cols(.default = readr::col_character()),
+                              name_repair = "minimal", progress = FALSE)
+    labels <- tolower(trimws(scores$label))
+  }
+  counts <- as.integer(table(factor(labels, levels = emotion_names)))
+  n <- sum(counts)
+  if (!n) stop(species, ": no valid labels for enrichment")
+  p <- vapply(counts, function(k) {
+    stats::binom.test(k, n, p = 1 / length(emotion_names), alternative = "greater")$p.value
+  }, numeric(1))
+  adjusted <- stats::p.adjust(p, method = "holm")
+  data.frame(species = species, cohort = cohort, emotion = emotion_names, count = counts,
+             denominator = n, p = p, p_holm = adjusted,
+             enriched = adjusted < 0.01 & counts / n > 1 / length(emotion_names))
+})
+enrichment <- do.call(rbind, enrichment)
+write.csv(enrichment, file.path(output_dir, paste0("emotion_enrichment_", cohort, ".csv")), row.names = FALSE)
+p_counts <- ggplot(enrichment, aes(emotion, count, fill = emotion)) +
+  geom_col() + geom_text(aes(label = ifelse(enriched, "*", "")), vjust = -0.3) +
+  facet_wrap(~species, scales = "free_y", nrow = 1) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = emotion_colours, guide = "none") +
+  labs(x = NULL, y = "Classified posts") + base_theme
+save_plot(p_counts, paste0("Figure_6A-D_", cohort), 26, 10)
+```
+
+## Figure 6I–L. Annual proportions of selected emotions
+
+```{r annual-main-figure}
+primary <- annual_chosen[annual_chosen$subset == "All valid classifications", ]
+p_year <- ggplot(primary, aes(year, percent, colour = top_emotion)) +
+  geom_line() + geom_point(size = 0.9) + facet_wrap(~species, nrow = 1, scales = "free_y") +
+  scale_colour_manual(values = emotion_colours) + labs(x = "Year", y = "Classified posts (%)", colour = "Emotion") +
+  base_theme
+save_plot(p_year, "Figure_6I-L", 24, 10)
+```

@@ -750,7 +750,7 @@ show(usa_heatmap)
 ## Getting map borders for North America
 
 ```{r}
-register_stadiamaps('625ef0ec-2f06-4711-aaa1-661c73460641' ,write = TRUE)
+register_stadiamaps(Sys.getenv("STADIA_MAPS_API_KEY"), write = FALSE)
 map_bounds <- c(-130, 20, -55, 60)
 coords.map <- get_stadiamap(map_bounds, zoom = 5, maptype = "stamen_toner_lite")
 coords.map <- ggmap(coords.map, extent="device", legend="none")

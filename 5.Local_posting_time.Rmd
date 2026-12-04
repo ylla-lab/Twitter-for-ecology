@@ -1,0 +1,211 @@
+---
+title: "Posting times in Figure S6"
+output: html_document
+params:
+  data_root: "data"
+  output_dir: "results/S6"
+  start_date_inclusive: "2011-01-01"
+  end_date_exclusive: "2022-12-31"
+---
+
+Knit with the four geocoded tweet CSVs in `data_root`. The three rows show UTC posting hour, local posting hour using the stored IANA time zone, and UTC weekday for the same posts. The original hourly filter includes 1 January 2011 through 30 December 2022. The audit records sample sizes at each filtering step. SVG export requires `svglite`.
+
+## Inputs and calendar checks
+
+```{r setup, include=FALSE}
+for (p in c('ggplot2','dplyr','knitr','rmarkdown','stringr')) {
+  if (!requireNamespace(p,quietly=TRUE)) stop('Install required package: ',p)
+}
+knitr::opts_chunk$set(echo=TRUE,message=FALSE,warning=TRUE,fig.width=10,fig.height=6.5,dpi=140)
+library(ggplot2)
+root <- path.expand(params$data_root)
+out <- path.expand(params$output_dir)
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+species_names <- c('Cockroach','Cricket','Monarch','Mosquito')
+files <- c('tweet_table_cockroach_geo_timezone.csv','tweet_table_crickets_geo_timezone.csv',
+           'tweet_table_monarch_geo_timezone.csv','tweet_table_mosquito_geo_timezone.csv')
+folders <- c('Cockroach','Crickets','Monarch','Mosquito')
+zones <- OlsonNames()
+start_date <- as.Date(params$start_date_inclusive)
+end_date <- as.Date(params$end_date_exclusive)
+stopifnot(!is.na(start_date),!is.na(end_date),start_date<end_date)
+paths <- mapply(function(f,d) {
+  x <- c(file.path(root,f),file.path(root,d,f)); x <- x[file.exists(x)]
+  if (!length(x)) stop('Missing input: ',f)
+  x[1]
+},files,folders,USE.NAMES=FALSE)
+```
+
+```{r conversion-and-tests}
+parse_utc <- function(x) {
+  # Twitter export timestamps must explicitly end in Z; never guess a zone.
+  valid <- !is.na(x) & grepl('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$',x)
+  value <- suppressWarnings(as.POSIXct(x,format='%Y-%m-%dT%H:%M:%OSZ',tz='UTC'))
+  value[!valid] <- as.POSIXct(NA,tz='UTC')
+  value
+}
+calendar_fields <- function(utc, zone) {
+  n <- length(utc)
+  ans <- data.frame(hour=rep(NA_integer_,n),weekday=rep(NA_integer_,n),
+                    date=rep(NA_character_,n),month=rep(NA_character_,n),
+                    year=rep(NA_integer_,n),offset=rep(NA_character_,n))
+  good <- !is.na(utc) & !is.na(zone) & zone %in% zones
+  for (z in unique(zone[good])) {
+    i <- which(good & zone == z)
+    # Extract each calendar field with an explicit zone; store plain values.
+    ans$hour[i] <- as.integer(format(utc[i],'%H',tz=z))
+    ans$weekday[i] <- as.integer(format(utc[i],'%u',tz=z))
+    ans$date[i] <- format(utc[i],'%Y-%m-%d',tz=z)
+    ans$month[i] <- format(utc[i],'%Y-%m',tz=z)
+    ans$year[i] <- as.integer(format(utc[i],'%Y',tz=z))
+    ans$offset[i] <- format(utc[i],'%z',tz=z)
+  }
+  ans
+}
+test_utc <- parse_utc(c('2022-07-01T12:00:00Z','2022-07-01T12:00:00Z',
+                       '2022-03-13T06:30:00Z','2022-03-13T07:30:00Z',
+                       '2022-11-06T05:30:00Z','2022-11-06T06:30:00Z',
+                       '2022-01-01T00:30:00Z','2022-01-01T12:00:00Z',
+                       '2022-01-01T12:00:00Z'))
+test_zones <- c('America/New_York','America/Los_Angeles',rep('America/New_York',5),
+                'America/St_Johns','invalid_zone')
+test <- calendar_fields(test_utc,test_zones)
+stopifnot(identical(test$hour,c(8L,5L,1L,3L,1L,1L,19L,8L,NA_integer_)),
+          test$date[7]=='2021-12-31',test$year[7]==2021L,test$weekday[7]==5L,
+          test$offset[5]=='-0400',test$offset[6]=='-0500',test$offset[8]=='-0330',
+          is.na(parse_utc('2022-01-01T12:00:00')))
+cat('Conversion checks passed: mixed zones, spring and autumn clock changes, half-hour offset, year/date boundary, missing zone.\n')
+```
+
+## Select posts and audit time conversion
+
+```{r read-and-audit, results='asis'}
+read_columns <- function(path,cols) {
+  header <- names(read.csv(path,nrows=0,check.names=FALSE))
+  if (length(setdiff(cols,header))) stop('Missing columns: ',paste(setdiff(cols,header),collapse=', '))
+  read.csv(path,colClasses=ifelse(header %in% cols,'character','NULL'),
+           check.names=FALSE,stringsAsFactors=FALSE,na.strings=c('','NA'),
+           comment.char='',fileEncoding='UTF-8')
+}
+all_records <- list(); audit_records <- list(); filter_records <- list()
+for (j in seq_along(paths)) {
+  sp <- species_names[j]
+  d <- read_columns(paths[j],c('tweet_id','author_id','text','lat','osm_address.country_code',
+                               'created_at','new_time','timezone'))
+  raw_n <- nrow(d)
+  same_n <- sum(!is.na(d$created_at) & !is.na(d$new_time) & d$created_at == d$new_time)
+  steps <- data.frame(species=sp,step='Input',n=raw_n)
+  record <- function(label,n) steps[nrow(steps)+1,] <<- list(sp,label,n)
+  d <- d[!is.na(d$lat) & nzchar(d$lat),]
+  record('Latitude present',nrow(d))
+  dup <- duplicated(d$tweet_id) | duplicated(d$tweet_id,fromLast=TRUE)
+  d <- d[!dup,]
+  record('Remove all repeated tweet-ID groups',nrow(d))
+  dup <- duplicated(d[c('author_id','text')]) | duplicated(d[c('author_id','text')],fromLast=TRUE)
+  d <- d[!dup,]
+  record('Remove all repeated author-text groups',nrow(d))
+  d <- d[d$osm_address.country_code %in% c('us','ca'),]
+  record('US or Canada',nrow(d))
+  keep <- !stringr::str_detect(d$text,stringr::regex('.etsy.|.ebay.|.store.',ignore_case=TRUE))
+  d <- d[which(keep),]
+  record('Original commercial-text expression',nrow(d))
+  d <- d[!is.na(d$author_id) & !d$author_id %in% c('1874470014','2739564603','1245954055'),]
+  record('Original account exclusions',nrow(d))
+  before_dates <- nrow(d)
+  u <- parse_utc(d$created_at)
+  original_time <- parse_utc(d$new_time)
+  if (anyNA(u) || anyNA(original_time)) stop(sp, ': missing/invalid timestamp after filtering.')
+  if (any(as.numeric(u)!=as.numeric(original_time))) stop(sp, ': new_time differs from created_at; review the original date basis before continuing.')
+  original_dates <- as.Date(original_time,tz='UTC')
+  full_year_n <- sum(original_dates>=as.Date('2011-01-01') & original_dates<as.Date('2023-01-01'))
+  keep <- original_dates>=start_date & original_dates<end_date
+  d <- d[keep,]; u <- u[keep]
+  record('Original hourly/weekday date window',nrow(d))
+  if (!nrow(d)) stop('No selected posts for ',sp)
+  if (anyNA(d$tweet_id) || anyDuplicated(d$tweet_id)) stop(sp, ': invalid selected IDs.')
+  if (anyNA(d$timezone) || any(!d$timezone %in% zones)) stop(sp, ': missing/invalid selected time zones; resolve them before analysis.')
+  utc_fields <- calendar_fields(u,rep('UTC',nrow(d)))
+  local_fields <- calendar_fields(u,d$timezone)
+  x <- data.frame(species=sp,timezone=d$timezone,
+    utc_hour=utc_fields$hour,local_hour=local_fields$hour,
+    utc_weekday=utc_fields$weekday,local_weekday=local_fields$weekday,
+    utc_date=utc_fields$date,local_date=local_fields$date,
+    utc_month=utc_fields$month,local_month=local_fields$month,
+    utc_year=utc_fields$year,local_year=local_fields$year)
+  stopifnot(!anyNA(x))
+  a <- data.frame(species=sp,raw_rows=raw_n,new_time_identical_to_created_at=same_n,
+    filtered_before_dates=before_dates,full_2011_2022_UTC_n=full_year_n,
+    selected_n=nrow(x),
+    local_dates_outside_original_window=sum(as.Date(x$local_date)<start_date | as.Date(x$local_date)>=end_date),
+    changed_hour=sum(x$local_hour!=x$utc_hour),changed_date=sum(x$local_date!=x$utc_date),
+    changed_month=sum(x$local_month!=x$utc_month),changed_year=sum(x$local_year!=x$utc_year))
+  for (v in c('hour','date','month','year')) a[[paste0('changed_',v,'_percent')]] <- 100*a[[paste0('changed_',v)]]/nrow(x)
+  record('Same selection with local calendar fields',nrow(x))
+  all_records[[j]] <- x; audit_records[[j]] <- a; filter_records[[j]] <- steps
+}
+dat <- dplyr::bind_rows(all_records)
+audit <- dplyr::bind_rows(audit_records)
+filter_audit <- dplyr::bind_rows(filter_records)
+write.csv(audit,file.path(out,'timestamp_and_cohort_audit.csv'),row.names=FALSE)
+write.csv(filter_audit,file.path(out,'filter_audit.csv'),row.names=FALSE)
+write.csv(data.frame(start_date_inclusive=as.character(start_date),end_date_exclusive=as.character(end_date),
+  selection_time_basis='Original new_time (verified identical to UTC created_at)',
+  conversion='Fixed selected IDs; calendar fields extracted in each archived IANA zone'),
+  file.path(out,'selection_definition.csv'),row.names=FALSE)
+knitr::kable(audit[c('species','raw_rows','new_time_identical_to_created_at')],caption='Original timestamp audit')
+knitr::kable(audit[c('species','full_2011_2022_UTC_n','selected_n')],
+  caption='Retained counts for complete years and the configured date window')
+knitr::kable(audit[c('species','changed_hour_percent','changed_date_percent','changed_month_percent','changed_year_percent')],
+  digits=3,caption='Calendar fields changed by time conversion (%)')
+```
+
+## Figure S6. UTC and local posting times
+
+```{r counts-and-figure}
+make_counts <- function(field,values,basis) {
+  n <- dplyr::count(dat,species,value=.data[[field]],name='n')
+  grid <- expand.grid(species=species_names,value=values,stringsAsFactors=FALSE)
+  n <- dplyr::left_join(grid,n,by=c('species','value'))
+  n$n[is.na(n$n)] <- 0L
+  n <- dplyr::mutate(dplyr::group_by(n,species),percent=100*n/sum(n))
+  n <- dplyr::ungroup(n);n$basis <- basis;n
+}
+hour_counts <- rbind(make_counts('utc_hour',0:23,'UTC'),make_counts('local_hour',0:23,'Local'))
+weekday_counts <- rbind(make_counts('utc_weekday',1:7,'UTC'),make_counts('local_weekday',1:7,'Local'))
+write.csv(hour_counts,file.path(out,'hourly_counts_UTC_and_local.csv'),row.names=FALSE)
+write.csv(weekday_counts,file.path(out,'weekday_counts_UTC_and_local.csv'),row.names=FALSE)
+```
+
+```{r three-row-figure, fig.width=10.24, fig.height=10.24}
+old_hour <- hour_counts[hour_counts$basis=='UTC',]; old_hour$measure <- 'Original hour (UTC)'
+new_hour <- hour_counts[hour_counts$basis=='Local',]; new_hour$measure <- 'Corrected hour (local time)'
+old_day <- weekday_counts[weekday_counts$basis=='UTC',]; old_day$measure <- 'Original weekday (UTC)'
+three_rows <- rbind(old_hour,new_hour,old_day)
+three_rows$measure <- factor(three_rows$measure,levels=c('Original hour (UTC)','Corrected hour (local time)','Original weekday (UTC)'))
+three_rows$species <- factor(three_rows$species,levels=species_names)
+# Give the UTC/local hourly panels the same vertical range within each taxon.
+hour_max <- aggregate(n~species,three_rows[three_rows$measure!='Original weekday (UTC)',],max)
+limit_rows <- merge(hour_max,data.frame(measure=levels(three_rows$measure)[1:2]))
+limit_rows$value <- 0
+limit_rows$measure <- factor(limit_rows$measure,levels=levels(three_rows$measure))
+limit_rows$species <- factor(limit_rows$species,levels=species_names)
+three_row_breaks <- function(limits) if (max(limits)>10) seq(0,21,3) else 1:7
+three_row_labels <- function(x) if (length(x)==7 && all(x==1:7)) c('Mon','Tue','Wed','Thu','Fri','Sat','Sun') else sprintf('%02d',x)
+p_three_rows <- ggplot(three_rows,aes(value,n)) +
+  geom_blank(data=limit_rows) + geom_col(fill='grey55',width=.82) +
+  facet_wrap(~measure+species,ncol=4,scales='free') +
+  scale_x_continuous(breaks=three_row_breaks,labels=three_row_labels) +
+  scale_y_continuous(labels=function(x) format(x,big.mark=',',scientific=FALSE,trim=TRUE),expand=expansion(mult=c(0,.06))) +
+  labs(x=NULL,y='Number of posts') +
+  theme_minimal(base_size=10) +
+  theme(panel.grid.minor=element_blank(),axis.text.x=element_text(angle=45,hjust=1),
+        strip.text=element_text(size=10),panel.spacing=grid::unit(1.0,'lines'),
+        plot.margin=margin(10,12,10,10))
+# Check that each row counts the same retained sample for each taxon.
+row_totals <- aggregate(n~species+measure,three_rows,sum)
+stopifnot(all(vapply(split(row_totals$n,row_totals$species),function(x) length(unique(x))==1,logical(1))))
+print(p_three_rows)
+if (!requireNamespace('svglite',quietly=TRUE)) stop('Install svglite to export the requested SVG.')
+ggsave(file.path(out,'Figure_S6_three_rows_UTC_local.svg'),p_three_rows,width=26,height=26,units='cm',device=svglite::svglite)
+ggsave(file.path(out,'Figure_S6_three_rows_UTC_local.png'),p_three_rows,width=26,height=26,units='cm',dpi=180)
+```
